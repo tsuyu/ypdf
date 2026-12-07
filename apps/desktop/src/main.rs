@@ -20,6 +20,8 @@ mod inspect;
 mod merge;
 mod ocr;
 mod outline;
+#[cfg(windows)]
+mod print;
 mod protect;
 mod recent;
 mod redact;

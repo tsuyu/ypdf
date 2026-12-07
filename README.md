@@ -24,7 +24,7 @@ listed and edited, forms can be filled, cleared, and flattened, and a document c
 marked up with highlights, notes, freehand ink, shapes, and stamps. A file can be checked
 against PDF/A — with the list of what that check does not cover printed beside the
 verdict — and digital signatures can be read and verified, including what each one
-actually covers.
+actually covers. On Windows, documents can be printed.
 
 See [PLAN.md](PLAN.md) for the milestone plan and [pdf-tool-spec.md](pdf-tool-spec.md)
 for the full product specification.
@@ -47,6 +47,7 @@ for the full product specification.
 | `crates/ypdf-annot` | Annotations: highlights, notes, ink, shapes, and stamps, each with its own appearance |
 | `crates/ypdf-pdfa` | PDF/A checking: parts 1–3, levels a/b/u, and an explicit list of what is not checked |
 | `crates/ypdf-sign` | Digital signatures: CMS/PKCS#7 verification, certificate details, and byte-range coverage |
+| `crates/ypdf-print` | Printing: page layout on paper, and the Windows print spooler |
 | `crates/ypdf-cli` | Scriptable command line and batch processing (`ypdf-cli` binary) |
 | `apps/desktop` | egui desktop application (`ypdf` binary) |
 
@@ -113,6 +114,7 @@ does to a file is in the command line as well.
 | `Ctrl+C` | Copy selection |
 | `Ctrl+Z` | Undo the last page edit |
 | `Ctrl+S` | Save |
+| `Ctrl+P` | Print (Windows) |
 | `Esc` | Close find, clear selection |
 | `R` | Rotate 90° clockwise |
 | `I` | Invert page colours |
@@ -140,6 +142,33 @@ without any network access, and the viewer refuses to follow launch actions.
 Findings are evidence rather than verdicts — a form that submits to a URL is
 ordinary in an expense claim and alarming in an invoice from a stranger, and only
 the person reading knows which this is.
+
+## Printing
+
+**Print…** in the toolbar (`Ctrl+P`) chooses what to print. You can print every page,
+the current page, the pages selected in the sidebar, or a range such as
+`1-3, 7, 10-`. You can also choose how each page sits on the paper: fitted or
+at actual size, and turned to match the paper's orientation. The standard
+Windows print dialog then chooses where to print: the printer, its properties,
+and the number of copies.
+
+- **What is on screen is what prints.** That includes changes that are not
+  saved yet.
+- **Pages are sent as images at the printer's resolution, up to 600 dpi.**
+  They are rendered a strip at a time, so a long job never holds more than a
+  few megabytes of pixels. It also never freezes the window, and it can be
+  cancelled between strips.
+- **Print permissions are honoured.** If the author allows only low-quality
+  printing, the document prints at 150 dpi. If the author does not allow
+  printing, yPDF says so and prints only after you confirm.
+
+Printing is Windows-only for now. Elsewhere the option is not shown.
+
+To test it without paper, print to the "Microsoft Print to PDF" printer:
+
+```bash
+cargo test -p ypdf-print --test spooler -- --ignored
+```
 
 ## Compressing
 

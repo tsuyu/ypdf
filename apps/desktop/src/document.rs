@@ -182,6 +182,13 @@ pub struct OpenDocument {
     pub pending_annotation: Option<ypdf_annot::Annotation>,
     /// A filled or flattened copy waiting to be saved.
     pub form_result: Option<Vec<u8>>,
+    /// What the file on disk permits for printing; `None` until known.
+    ///
+    /// Taken only from the file itself, never from an edited copy: an edit
+    /// hands the viewer an unencrypted copy that would report printing as
+    /// allowed, but the restriction belongs to the file the user opened.
+    #[cfg_attr(not(windows), expect(dead_code, reason = "printing is Windows-only"))]
+    pub print_permission: Option<ypdf_render::PrintPermission>,
 }
 
 impl OpenDocument {
@@ -229,6 +236,7 @@ impl OpenDocument {
             annotation_bytes: None,
             pending_annotation: None,
             form_result: None,
+            print_permission: None,
         }
     }
 
@@ -467,6 +475,7 @@ mod tests {
             path: PathBuf::from("t.pdf"),
             page_count: 3,
             page_sizes_pt: vec![(612.0, 792.0); 3],
+            print: Some(ypdf_render::PrintPermission::Allowed),
         });
         doc
     }

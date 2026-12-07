@@ -666,6 +666,7 @@ mod tests {
             path: PathBuf::from("t.pdf"),
             page_count: pages,
             page_sizes_pt: vec![(612.0, 792.0); pages as usize],
+            print: Some(ypdf_render::PrintPermission::Allowed),
         });
         doc.zoom = Zoom::Scale(1.0);
         doc.scale = 1.0;

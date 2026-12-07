@@ -224,6 +224,7 @@ mod tests {
             path: PathBuf::from("t.pdf"),
             page_count: 10,
             page_sizes_pt: vec![(612.0, 792.0); 10],
+            print: Some(ypdf_render::PrintPermission::Allowed),
         });
         doc
     }

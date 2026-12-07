@@ -844,3 +844,207 @@ fn pdfium_draws_the_annotations_ypdf_writes() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Wait for `doc` to open and return what the render thread measured.
+fn opened(render: &RenderHandle, doc: ypdf_render::DocumentId) -> Box<ypdf_render::DocumentInfo> {
+    until(render, |event| match event {
+        RenderEvent::Opened { doc: d, info } if d == doc => Some(info),
+        RenderEvent::Failed { doc: d, error, .. } if d == doc => {
+            panic!("{}", error.report().to_human())
+        }
+        _ => None,
+    })
+}
+
+/// Strips rendered for a printer have to stack into exactly the page a single
+/// strip of full height shows: any seam, offset or row lost between strips
+/// would print as a line across the paper.
+#[test]
+fn print_strips_stack_into_the_whole_page() {
+    use ypdf_render::BandRequest;
+
+    let (_gate, render) = handle();
+    let doc = render.open(fixture("two-pages.pdf"), None);
+    let info = opened(&render, doc);
+    assert_eq!(info.print, Some(ypdf_render::PrintPermission::Allowed));
+
+    let strips = render.band_renderer();
+    let request = |top, rows| BandRequest {
+        doc,
+        page: 0,
+        width: 425,
+        height: 550,
+        rotation: QuarterTurns(0),
+        top,
+        rows,
+    };
+
+    let whole = strips.render(request(0, 550)).expect("whole page");
+    assert_eq!((whole.width, whole.rows), (425, 550));
+    assert_eq!(whole.bgrx.len(), 425 * 550 * 4);
+    // White margin in the corner, and some ink somewhere.
+    assert_eq!(&whole.bgrx[0..3], &[255, 255, 255]);
+    assert!(
+        whole
+            .bgrx
+            .chunks_exact(4)
+            .any(|px| px[0] < 128 && px[1] < 128 && px[2] < 128),
+        "the page printed blank"
+    );
+
+    let mut stacked = Vec::new();
+    for (top, rows) in [(0, 200), (200, 200), (400, 150)] {
+        let strip = strips.render(request(top, rows)).expect("strip");
+        assert_eq!(strip.rows, rows);
+        stacked.extend_from_slice(&strip.bgrx);
+    }
+    assert!(stacked == whole.bgrx, "strips do not meet seamlessly");
+
+    // A strip running off the bottom is refused, not silently cropped.
+    assert!(strips.render(request(500, 100)).is_err());
+}
+
+/// A strip for a closed document is an error the print job can report, not a
+/// wait that never ends.
+#[test]
+fn a_strip_for_a_closed_document_fails() {
+    use ypdf_render::BandRequest;
+
+    let (_gate, render) = handle();
+    let doc = render.open(fixture("two-pages.pdf"), None);
+    opened(&render, doc);
+    let strips = render.band_renderer();
+    render.close(doc);
+
+    let result = strips.render(BandRequest {
+        doc,
+        page: 0,
+        width: 100,
+        height: 100,
+        rotation: QuarterTurns(0),
+        top: 0,
+        rows: 10,
+    });
+    assert!(result.is_err());
+}
+
+/// The print permission as the document's flags state it, for the ciphers
+/// PDFium's binding can classify, and an honest "don't know" for AES-256,
+/// which it cannot.
+#[test]
+fn print_permission_follows_the_flags() {
+    use ypdf_crypt::{Algorithm, EncryptSettings, Permissions};
+    use ypdf_doc::Pdf;
+    use ypdf_render::PrintPermission;
+
+    let (_gate, render) = handle();
+    let dir = std::env::temp_dir().join("ypdf-render-print-permission");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch directory");
+
+    let low = Permissions {
+        print: true,
+        print_high_quality: false,
+        ..Permissions::none()
+    };
+    for (algorithm, permissions, expected, name) in [
+        (
+            Algorithm::Aes128,
+            Permissions::all(),
+            Some(PrintPermission::Allowed),
+            "all.pdf",
+        ),
+        (
+            Algorithm::Aes128,
+            low,
+            Some(PrintPermission::LowQuality),
+            "low.pdf",
+        ),
+        (
+            Algorithm::Aes128,
+            Permissions::none(),
+            Some(PrintPermission::Denied),
+            "none.pdf",
+        ),
+        (Algorithm::Aes256, Permissions::none(), None, "aes256.pdf"),
+    ] {
+        let mut pdf = Pdf::open(fixture("two-pages.pdf")).expect("fixture opens");
+        let bytes = ypdf_crypt::encrypt(
+            &mut pdf,
+            &EncryptSettings {
+                algorithm,
+                user_password: String::new(),
+                owner_password: "owner".into(),
+                permissions,
+            },
+        )
+        .expect("encrypts");
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).expect("writes");
+
+        let doc = render.open(path, None);
+        let info = opened(&render, doc);
+        assert_eq!(info.print, expected, "{name}");
+        render.close(doc);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two things a landscape print relies on. A page's own `/Rotate` is already
+/// applied in the size the viewer is told, which is the size layout decides
+/// orientation from. And a strip asked for with a quarter turn comes back with
+/// the page turned into its swapped dimensions, not squeezed.
+#[test]
+fn rotation_reaches_print_layout_and_strips() {
+    use ypdf_doc::Pdf;
+    use ypdf_render::BandRequest;
+
+    let (_gate, render) = handle();
+    let dir = std::env::temp_dir().join("ypdf-render-print-rotation");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch directory");
+
+    let mut pdf = Pdf::open(fixture("two-pages.pdf")).expect("fixture opens");
+    pdf.rotate(&[1], 1).expect("rotates page 1");
+    let path = dir.join("rotated.pdf");
+    std::fs::write(&path, pdf.to_bytes().expect("serializes")).expect("writes");
+
+    let doc = render.open(path, None);
+    let info = opened(&render, doc);
+    assert_eq!(
+        info.page_sizes_pt[0],
+        (792.0, 612.0),
+        "/Rotate 90 is applied"
+    );
+    assert_eq!(
+        info.page_sizes_pt[1],
+        (612.0, 792.0),
+        "the other page is not"
+    );
+
+    // Page 2 is portrait; turned a quarter it is landscape.
+    let turned = render
+        .band_renderer()
+        .render(BandRequest {
+            doc,
+            page: 1,
+            width: 550,
+            height: 425,
+            rotation: QuarterTurns(1),
+            top: 0,
+            rows: 425,
+        })
+        .expect("turned strip");
+    assert_eq!((turned.width, turned.rows), (550, 425));
+    assert_eq!(turned.bgrx.len(), 550 * 425 * 4);
+    assert!(
+        turned
+            .bgrx
+            .chunks_exact(4)
+            .any(|px| px[0] < 128 && px[1] < 128 && px[2] < 128),
+        "the turned page printed blank"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

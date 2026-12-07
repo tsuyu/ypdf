@@ -39,3 +39,9 @@ ypdf-annot = { version = "0.1.0", path = "../../crates/ypdf-annot" }
 ypdf-pdfa = { version = "0.1.0", path = "../../crates/ypdf-pdfa" }
 ypdf-sign = { version = "0.1.0", path = "../../crates/ypdf-sign" }
 crossbeam-channel = "0.5.16"
+
+# Printing goes through the Windows print spooler. The window handle is only
+# needed to give the print dialog an owner.
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6.2"
+ypdf-print = { version = "0.1.0", path = "../../crates/ypdf-print" }

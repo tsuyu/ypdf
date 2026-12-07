@@ -48,8 +48,8 @@ pub use text::{
     CharBox, FontFace, LinkTarget, PageAnalysis, PageLink, PageText, RectPt, SearchOptions,
     TextMatch, find_matches,
 };
-pub use thread::{RenderHandle, prefetch_window, priority_for_distance};
+pub use thread::{BandRenderer, RenderHandle, prefetch_window, priority_for_distance};
 pub use types::{
-    DocumentId, DocumentInfo, PageIndex, Priority, QuarterTurns, RenderEvent, RenderRequest,
-    RenderedPage,
+    Band, BandRequest, DocumentId, DocumentInfo, PageIndex, PrintPermission, Priority,
+    QuarterTurns, RenderEvent, RenderRequest, RenderedPage,
 };

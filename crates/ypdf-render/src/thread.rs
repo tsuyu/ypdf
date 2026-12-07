@@ -12,7 +12,8 @@ use std::thread::JoinHandle;
 
 use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
 use pdfium_render::prelude::{
-    PdfDocument, PdfFontWeight, PdfPageRenderRotation, PdfRenderConfig, Pdfium, Pixels,
+    PdfBitmap, PdfBitmapFormat, PdfDocument, PdfFontWeight, PdfPageRenderRotation, PdfRenderConfig,
+    Pdfium, Pixels,
 };
 use ypdf_core::{Error, ParseFailure, Result};
 
@@ -21,8 +22,8 @@ use crate::library;
 use crate::queue::RenderQueue;
 use crate::text::{CharBox, FontFace, LinkTarget, PageAnalysis, PageLink, PageText, RectPt};
 use crate::types::{
-    DocumentId, DocumentInfo, PageIndex, Priority, QuarterTurns, RenderEvent, RenderRequest,
-    RenderedPage,
+    Band, BandRequest, DocumentId, DocumentInfo, PageIndex, PrintPermission, Priority,
+    QuarterTurns, RenderEvent, RenderRequest, RenderedPage,
 };
 
 /// Widest raster we will produce, in pixels.
@@ -30,6 +31,18 @@ use crate::types::{
 /// Above this, GPU texture limits and memory cost both bite; the viewer tiles
 /// or downsamples instead of asking for more.
 const MAX_TARGET_WIDTH: u32 = 8192;
+
+/// Largest side of a page rendered for a printer, in pixels.
+///
+/// A1 at 600 dpi is about 14 000 pixels wide. Anything past this is a mistake
+/// in the caller's arithmetic, not a real sheet of paper.
+const MAX_PRINT_SIDE: u32 = 20_000;
+
+/// Largest strip handed back in one piece, in bytes.
+const MAX_BAND_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Where a strip's answer goes.
+type BandReply = Sender<Result<Band>>;
 
 /// Guards the one-render-thread-at-a-time rule. PDFium has no lock of its own;
 /// this is the lock.
@@ -59,7 +72,44 @@ enum Command {
         doc: DocumentId,
         generation: u64,
     },
+    Band {
+        request: BandRequest,
+        reply: BandReply,
+    },
     Shutdown,
+}
+
+/// A connection to the render thread for work that runs off the GUI thread
+/// and waits for its answer — printing.
+///
+/// Cheap to clone and safe to send to another thread. It does not keep the
+/// render thread alive: once the [`RenderHandle`] is dropped, every call fails.
+#[derive(Clone, Debug)]
+pub struct BandRenderer {
+    commands: Sender<Command>,
+}
+
+impl BandRenderer {
+    /// Render one strip of a page and wait for it.
+    ///
+    /// Strips sit behind every page the viewer is waiting for, so a long print
+    /// job slows the viewer down without ever freezing it. Fails if the
+    /// document is closed or replaced by an edit while the strip waits: what
+    /// was being printed no longer exists.
+    pub fn render(&self, request: BandRequest) -> Result<Band> {
+        let (reply, answer) = bounded(1);
+        self.commands
+            .send(Command::Band { request, reply })
+            .map_err(|_| render_thread_gone())?;
+        answer.recv().map_err(|_| render_thread_gone())?
+    }
+}
+
+fn render_thread_gone() -> Error {
+    Error::Backend {
+        backend: "pdfium",
+        detail: "The render thread has stopped.".into(),
+    }
 }
 
 /// The GUI's connection to the render thread.
@@ -174,6 +224,14 @@ impl RenderHandle {
         self.send(Command::Invalidate { doc, generation });
     }
 
+    /// A blocking connection for a worker thread, such as a print job.
+    #[must_use]
+    pub fn band_renderer(&self) -> BandRenderer {
+        BandRenderer {
+            commands: self.commands.clone(),
+        }
+    }
+
     /// Drain everything the thread has sent since the last call. Never blocks,
     /// so it is safe to call once per frame.
     pub fn drain_events(&self) -> impl Iterator<Item = RenderEvent> + '_ {
@@ -226,11 +284,14 @@ fn render_thread(
     let mut queue = RenderQueue::new();
     // Text extraction is strictly background work, behind every raster.
     let mut analyses: VecDeque<(DocumentId, PageIndex)> = VecDeque::new();
+    // Print strips: behind what the viewer is waiting for, ahead of text
+    // extraction, because a printer is waiting for them.
+    let mut bands: VecDeque<(BandRequest, BandReply)> = VecDeque::new();
 
     loop {
         // Block only when there is nothing to render; otherwise take whatever
         // has arrived and get back to work.
-        let first = if queue.is_empty() && analyses.is_empty() {
+        let first = if queue.is_empty() && analyses.is_empty() && bands.is_empty() {
             match commands.recv() {
                 Ok(command) => Some(command),
                 Err(_) => break,
@@ -247,6 +308,7 @@ fn render_thread(
                 &mut documents,
                 &mut queue,
                 &mut analyses,
+                &mut bands,
                 events,
             ) {
                 stop = true;
@@ -263,11 +325,21 @@ fn render_thread(
                 continue;
             }
             render_one(&request, &documents, events);
+        } else if let Some((request, reply)) = bands.pop_front() {
+            let answer = documents.get(&request.doc).map_or_else(
+                || Err(document_gone()),
+                |document| render_band(document, &request),
+            );
+            // The job may have been cancelled while the strip rendered.
+            let _ = reply.send(answer);
         } else if let Some((doc, page)) = analyses.pop_front() {
             analyze_one(doc, page, &documents, events);
         }
     }
 
+    // A worker still waiting must hear that nothing is coming. Dropping the
+    // replies does that.
+    bands.clear();
     // Documents borrow from the leaked Pdfium; drop them before the thread ends.
     documents.clear();
     tracing::debug!("render thread stopped");
@@ -280,10 +352,12 @@ fn handle_command(
     documents: &mut HashMap<DocumentId, PdfDocument<'static>>,
     queue: &mut RenderQueue,
     analyses: &mut VecDeque<(DocumentId, PageIndex)>,
+    bands: &mut VecDeque<(BandRequest, BandReply)>,
     events: &Sender<RenderEvent>,
 ) -> bool {
     match command {
         Command::Shutdown => return true,
+        Command::Band { request, reply } => bands.push_back((request, reply)),
         Command::Open {
             doc,
             path,
@@ -315,6 +389,7 @@ fn handle_command(
             documents.remove(&doc);
             queue.drop_document(doc);
             analyses.retain(|(d, _)| *d != doc);
+            fail_bands(bands, doc);
 
             match open_bytes(pdfium, bytes) {
                 Ok((document, info)) => {
@@ -341,6 +416,7 @@ fn handle_command(
             documents.remove(&doc);
             queue.drop_document(doc);
             analyses.retain(|(d, _)| *d != doc);
+            fail_bands(bands, doc);
             emit(events, RenderEvent::Closed { doc });
         }
         Command::Render(request) => queue.push(request),
@@ -414,7 +490,123 @@ fn measure(document: &PdfDocument<'static>, path: PathBuf) -> DocumentInfo {
         path,
         page_count,
         page_sizes_pt,
+        print: print_permission(document),
     }
+}
+
+/// Read the document's printing permission, or `None` if the binding cannot.
+///
+/// The binding classifies the flags by security handler revision and knows
+/// revisions 2 to 4 only, so an AES-256 file comes back as an error. That is
+/// "not known", not "denied": guessing either way would be wrong for some
+/// files, so the caller is told to find out another way.
+fn print_permission(document: &PdfDocument<'static>) -> Option<PrintPermission> {
+    let permissions = document.permissions();
+    match (
+        permissions.can_print_high_quality(),
+        permissions.can_print_only_low_quality(),
+    ) {
+        (Ok(true), _) => Some(PrintPermission::Allowed),
+        (Ok(false), Ok(true)) => Some(PrintPermission::LowQuality),
+        (Ok(false), Ok(false)) => Some(PrintPermission::Denied),
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::debug!("PDFium cannot classify the print permission: {e:?}");
+            None
+        }
+    }
+}
+
+/// Answer every strip still waiting for `doc` with an error: the document it
+/// was going to come from is gone or has been replaced.
+fn fail_bands(bands: &mut VecDeque<(BandRequest, BandReply)>, doc: DocumentId) {
+    bands.retain(|(request, reply)| {
+        if request.doc == doc {
+            let _ = reply.send(Err(document_gone()));
+            false
+        } else {
+            true
+        }
+    });
+}
+
+fn document_gone() -> Error {
+    Error::Backend {
+        backend: "pdfium",
+        detail: "The document was closed or changed while it was printing.".into(),
+    }
+}
+
+/// Render one strip of a page for a printer.
+///
+/// The page is laid out at its full size and shifted up by `top`, into a
+/// bitmap only `rows` tall; PDFium draws only what lands inside it. Printing
+/// flags are on, so annotations print the way their print flag says and form
+/// fields show their values.
+fn render_band(document: &PdfDocument<'static>, request: &BandRequest) -> Result<Band> {
+    let invalid = |detail: String| Error::parse(ParseFailure::Other { detail });
+
+    let (width, height) = (request.width, request.height);
+    if width == 0 || height == 0 || width > MAX_PRINT_SIDE || height > MAX_PRINT_SIDE {
+        return Err(invalid(format!(
+            "A {width}×{height} pixel page cannot be printed."
+        )));
+    }
+    if request.rows == 0 || request.top.saturating_add(request.rows) > height {
+        return Err(invalid(format!(
+            "Rows {}..{} are outside a {height} pixel page.",
+            request.top,
+            request.top.saturating_add(request.rows)
+        )));
+    }
+    if u64::from(width) * u64::from(request.rows) * 4 > MAX_BAND_BYTES {
+        return Err(invalid(format!(
+            "A {width}×{} pixel strip is too large to render in one piece.",
+            request.rows
+        )));
+    }
+
+    let pages = document.pages();
+    let count = pages.len();
+    if request.page < 0 || request.page >= count {
+        return Err(Error::PageOutOfRange {
+            requested: u32::try_from(request.page.saturating_add(1)).unwrap_or(u32::MAX),
+            pages: u32::try_from(count).unwrap_or(u32::MAX),
+        });
+    }
+    let page = pages.get(request.page).map_err(|e| from_pdfium(&e, None))?;
+
+    // All three were bounded above by MAX_PRINT_SIDE, well inside an i32.
+    let pixels = |value: u32| Pixels::try_from(value).unwrap_or(Pixels::MAX);
+    let mut bitmap = PdfBitmap::empty(pixels(width), pixels(request.rows), PdfBitmapFormat::BGRx)
+        .map_err(|e| from_pdfium(&e, None))?;
+
+    let config = PdfRenderConfig::new()
+        .set_target_size(pixels(width), pixels(height))
+        .rotate(rotation(request.rotation), false)
+        .use_print_quality(true)
+        .render_annotations(true)
+        .render_form_data(true)
+        .set_origin(0, -pixels(request.top));
+    page.render_into_bitmap_with_config(&mut bitmap, &config)
+        .map_err(|e| from_pdfium(&e, None))?;
+
+    let bgrx = bitmap.as_raw_bytes();
+    let expected = usize::try_from(u64::from(width) * u64::from(request.rows) * 4).unwrap_or(0);
+    if bgrx.len() != expected {
+        return Err(Error::Backend {
+            backend: "pdfium",
+            detail: format!(
+                "A print strip came back as {} bytes, expected {expected}.",
+                bgrx.len()
+            ),
+        });
+    }
+
+    Ok(Band {
+        width,
+        rows: request.rows,
+        bgrx,
+    })
 }
 
 fn is_password_error(e: &pdfium_render::prelude::PdfiumError) -> bool {

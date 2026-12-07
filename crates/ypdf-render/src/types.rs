@@ -120,6 +120,68 @@ pub struct DocumentInfo {
     /// Page sizes in PDF points, in page order. Lets the GUI lay out and size
     /// placeholders before a single page has been rendered.
     pub page_sizes_pt: Vec<(f32, f32)>,
+    /// What the document's permission flags say about printing it.
+    ///
+    /// `None` when PDFium's binding cannot read them: it understands the
+    /// security handlers of RC4 and AES-128 files but not AES-256 (revisions 5
+    /// and 6). The flags are then read from the file another way, by the
+    /// caller, when they are needed.
+    pub print: Option<PrintPermission>,
+}
+
+/// What a document's permission flags allow for printing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrintPermission {
+    /// Printing at full quality is allowed (or the file is not protected).
+    #[default]
+    Allowed,
+    /// Printing is allowed, but only to a degraded representation.
+    LowQuality,
+    /// The author did not permit printing.
+    Denied,
+}
+
+/// One horizontal strip of a page rendered for a printer.
+///
+/// A page at printer resolution is too big to hold whole — Letter at 600 dpi is
+/// 135 MB of pixels — so it is rendered and sent a strip at a time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BandRequest {
+    /// Which document.
+    pub doc: DocumentId,
+    /// Which page.
+    pub page: PageIndex,
+    /// Width of the whole page raster, in pixels, after `rotation`.
+    pub width: u32,
+    /// Height of the whole page raster, in pixels, after `rotation`.
+    pub height: u32,
+    /// Quarter turns applied on top of the page's own rotation.
+    pub rotation: QuarterTurns,
+    /// First row of the strip.
+    pub top: u32,
+    /// Rows in the strip.
+    pub rows: u32,
+}
+
+/// A rendered strip: `width * rows` pixels, 4 bytes each, in blue-green-red
+/// order with the fourth byte unused — the layout a Windows DIB expects.
+#[derive(Clone)]
+pub struct Band {
+    /// Pixel width.
+    pub width: u32,
+    /// Pixel rows.
+    pub rows: u32,
+    /// Tightly packed BGRx, `width * rows * 4` bytes.
+    pub bgrx: Vec<u8>,
+}
+
+impl std::fmt::Debug for Band {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Band")
+            .field("size", &(self.width, self.rows))
+            .field("bytes", &self.bgrx.len())
+            .finish()
+    }
 }
 
 impl DocumentInfo {

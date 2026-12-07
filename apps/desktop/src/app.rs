@@ -64,6 +64,15 @@ pub struct YpdfApp {
     /// it has to be reachable with no document open at all — which is exactly
     /// when someone has a folder of scans and no PDF yet.
     images: crate::images::ImagesDialog,
+    /// The print panel and the job it is running (spec §2.1).
+    ///
+    /// Not per-document: there is one printer queue and one job at a time,
+    /// and the job keeps running when the user switches tabs.
+    #[cfg(windows)]
+    print: crate::print::PrintPanel,
+    /// The main window, as a raw `HWND`, so the print dialog has an owner.
+    #[cfg(windows)]
+    window: Option<isize>,
 }
 
 impl YpdfApp {
@@ -93,6 +102,10 @@ impl YpdfApp {
             status_error: None,
             focus_search: false,
             images: crate::images::ImagesDialog::default(),
+            #[cfg(windows)]
+            print: crate::print::PrintPanel::default(),
+            #[cfg(windows)]
+            window: None,
         };
         for path in open {
             app.open(path);
@@ -134,9 +147,20 @@ impl YpdfApp {
                 RenderEvent::Opened { doc, info } => {
                     if let Some(target) = self.documents.iter_mut().find(|d| d.id == doc) {
                         tracing::info!(pages = info.page_count, "document ready");
+                        // Only a document opened from its file speaks for the
+                        // file's permissions; an edited copy arrives as bytes,
+                        // with no path and no encryption.
+                        if !info.path.as_os_str().is_empty() {
+                            target.print_permission = info.print;
+                        }
                         target.info = Some(*info);
                         target.inspection.invalidate();
                     }
+                    // An edit replaced the document a job is printing from:
+                    // what is left of the job would come from a different
+                    // document, so none of it is sent.
+                    #[cfg(windows)]
+                    self.print.document_changed(doc);
                 }
                 RenderEvent::Page(page) => {
                     if let Some(target) = self.documents.iter_mut().find(|d| d.id == page.doc) {
@@ -257,6 +281,11 @@ impl YpdfApp {
                 i.modifiers.command && i.key_pressed(Key::Z),
             )
         });
+        #[cfg(windows)]
+        if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::P)) && !self.documents.is_empty()
+        {
+            self.print.show_panel();
+        }
         if save {
             let dirty = self
                 .documents
@@ -780,6 +809,101 @@ impl YpdfApp {
             crate::export::Action::SaveDocx => self.save_export(Format::Docx),
             crate::export::Action::Copy => self.copy_markdown(ctx),
         }
+    }
+
+    /// Draw the print panel, collect a finished job, and start a new one
+    /// (spec §2.1).
+    #[cfg(windows)]
+    fn handle_print(&mut self, ctx: &egui::Context) {
+        if let Some(error) = self.print.poll() {
+            self.status_error = Some(error);
+        }
+
+        let doc = self.documents.get(self.active);
+        let target = doc.map(|doc| crate::print::Target {
+            doc: doc.id,
+            page_count: doc.page_count(),
+            current_page: doc.current_page,
+            selected: &doc.selected_pages,
+            permission: doc.print_permission,
+            unsaved: doc.edits.is_dirty()
+                || doc.annotation_bytes.is_some()
+                || doc.form_result.is_some()
+                || doc.redact.result.is_some()
+                || doc.watermark.result.is_some()
+                || doc.ocr.result.is_some()
+                || doc.compressed.is_some(),
+        });
+        let Some(crate::print::Action::Print) = self.print.show(ctx, target.as_ref()) else {
+            return;
+        };
+        let Some(target) = target else {
+            return;
+        };
+
+        let pages = match self.print.pages(&target) {
+            Ok(pages) if pages.is_empty() => {
+                self.print.fail(&ypdf_core::Error::InvalidPageRange {
+                    spec: "no pages".into(),
+                });
+                return;
+            }
+            Ok(pages) => pages,
+            Err(e) => {
+                self.print.fail(&e);
+                return;
+            }
+        };
+        let Some(doc) = self.documents.get_mut(self.active) else {
+            return;
+        };
+
+        // PDFium could not read the flags (an AES-256 file): read them from
+        // the file itself, once.
+        let permission = match doc.print_permission {
+            Some(permission) => permission,
+            None => match crate::print::read_permission(doc.edits.source(), doc.edits.password()) {
+                Ok(permission) => {
+                    doc.print_permission = Some(permission);
+                    permission
+                }
+                Err(e) => {
+                    self.print.fail(&e);
+                    return;
+                }
+            },
+        };
+        if !self.print.may_print(doc.id, permission) {
+            // The panel now says why, and offers to go ahead anyway.
+            return;
+        }
+
+        let Some(info) = &doc.info else { return };
+        let pages: Vec<ypdf_print::PageToPrint> = pages
+            .into_iter()
+            .filter_map(|page| {
+                let size = *info.page_sizes_pt.get(usize::try_from(page).ok()?)?;
+                Some(ypdf_print::PageToPrint {
+                    index: u32::try_from(page).ok()?,
+                    size_pt: size,
+                })
+            })
+            .collect();
+
+        // Modal: blocks this frame until the user picks a printer or cancels.
+        let printer = match ypdf_print::Printer::choose(self.window) {
+            Ok(Some(printer)) => printer,
+            Ok(None) => return,
+            Err(e) => {
+                self.print.fail(&e);
+                return;
+            }
+        };
+
+        let options = self.print.options(&doc.title(), permission);
+        let (id, renderer) = (doc.id, self.render.band_renderer());
+        self.print
+            .start(ctx, &printer, renderer, id, pages, options);
     }
 
     /// Ask for the text of every page, then wait.
@@ -2373,6 +2497,26 @@ impl YpdfApp {
                     ui.toggle_value(&mut doc.annotate.open, "Annotate")
                         .on_hover_text("Highlight, comment, and draw (spec §10)");
                 }
+                #[cfg(windows)]
+                if !self.documents.is_empty() {
+                    let label = if self.print.is_printing() {
+                        "Print · busy"
+                    } else {
+                        "Print…"
+                    };
+                    let mut open = self.print.open;
+                    if ui
+                        .toggle_value(&mut open, label)
+                        .on_hover_text("Print the document (Ctrl+P)")
+                        .changed()
+                    {
+                        if open {
+                            self.print.show_panel();
+                        } else {
+                            self.print.open = false;
+                        }
+                    }
+                }
                 ui.separator();
                 self.edit_controls(ui);
                 ui.separator();
@@ -2642,8 +2786,14 @@ impl YpdfApp {
 }
 
 impl eframe::App for YpdfApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        #[cfg(windows)]
+        {
+            self.window = owner_window(frame);
+        }
+        #[cfg(not(windows))]
+        let _ = frame;
         self.take_render_events(&ctx);
         self.take_dropped_files(&ctx);
         self.take_shortcuts(&ctx);
@@ -2663,6 +2813,8 @@ impl eframe::App for YpdfApp {
         self.handle_forms(&ctx);
         self.handle_annotations(&ctx);
         self.handle_protect(&ctx);
+        #[cfg(windows)]
+        self.handle_print(&ctx);
 
         self.top_bar(ui);
         self.search_bar(ui);
@@ -2672,6 +2824,20 @@ impl eframe::App for YpdfApp {
 
     fn on_exit(&mut self) {
         tracing::info!("yPDF shutting down");
+        // Before the render thread goes: a job waiting on a strip would
+        // otherwise be left holding half a document in the spooler.
+        #[cfg(windows)]
+        self.print.shut_down();
+    }
+}
+
+/// The main window's `HWND`, for dialogs that need an owner.
+#[cfg(windows)]
+fn owner_window(frame: &eframe::Frame) -> Option<isize> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match frame.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
     }
 }
 
