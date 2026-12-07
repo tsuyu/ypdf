@@ -24,7 +24,10 @@ listed and edited, forms can be filled, cleared, and flattened, and a document c
 marked up with highlights, notes, freehand ink, shapes, and stamps. A file can be checked
 against PDF/A — with the list of what that check does not cover printed beside the
 verdict — and digital signatures can be read and verified, including what each one
-actually covers. On Windows, documents can be printed.
+actually covers. On Windows, documents can be printed. The interface has a dark
+theme, a light theme, and an option to follow the system. Switch with the button
+at the right of the status bar, which shows the current theme; the choice is
+remembered in `settings.json`, beside the recent-files list.
 
 See [PLAN.md](PLAN.md) for the milestone plan and [pdf-tool-spec.md](pdf-tool-spec.md)
 for the full product specification.
@@ -115,6 +118,7 @@ does to a file is in the command line as well.
 | `Ctrl+Z` | Undo the last page edit |
 | `Ctrl+S` | Save |
 | `Ctrl+P` | Print (Windows) |
+| `Ctrl+Shift+L` | Colour theme: dark → light → follow the system |
 | `Esc` | Close find, clear selection |
 | `R` | Rotate 90° clockwise |
 | `I` | Invert page colours |

@@ -26,6 +26,7 @@ mod protect;
 mod recent;
 mod redact;
 mod search;
+mod settings;
 mod split;
 mod textures;
 mod thumbnails;

@@ -108,15 +108,54 @@ impl Inspection {
     }
 }
 
+/// The status colours egui's visuals do not provide, for one theme.
+///
+/// Bright colours that read well on a dark panel wash out on a light one, so
+/// each theme has its own set. The tests hold both to a contrast floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Palette {
+    critical: Color32,
+    high: Color32,
+    /// Intact signatures, passed checks.
+    good: Color32,
+}
+
+const DARK_PALETTE: Palette = Palette {
+    critical: Color32::from_rgb(255, 90, 90),
+    high: Color32::from_rgb(255, 145, 60),
+    good: Color32::from_rgb(120, 190, 120),
+};
+
+const LIGHT_PALETTE: Palette = Palette {
+    critical: Color32::from_rgb(200, 30, 30),
+    high: Color32::from_rgb(180, 85, 0),
+    good: Color32::from_rgb(30, 130, 50),
+};
+
+fn palette(ui: &Ui) -> Palette {
+    if ui.visuals().dark_mode {
+        DARK_PALETTE
+    } else {
+        LIGHT_PALETTE
+    }
+}
+
 /// Colour for a severity, readable in both themes.
 #[must_use]
 pub fn severity_colour(ui: &Ui, severity: Severity) -> Color32 {
     match severity {
-        Severity::Critical => Color32::from_rgb(255, 90, 90),
-        Severity::High => Color32::from_rgb(255, 145, 60),
+        Severity::Critical => palette(ui).critical,
+        Severity::High => palette(ui).high,
         Severity::Warning => ui.visuals().warn_fg_color,
         Severity::Info => ui.visuals().weak_text_color(),
     }
+}
+
+/// Colour for something that checked out: an intact signature, a passed
+/// check.
+#[must_use]
+pub fn good_colour(ui: &Ui) -> Color32 {
+    palette(ui).good
 }
 
 /// Draw the panel. Returns true when the user asked to apply metadata edits.
@@ -134,7 +173,7 @@ pub fn show(ui: &mut Ui, inspection: &mut Inspection) -> bool {
         ui.selectable_value(&mut inspection.tab, Tab::Archival, "PDF/A");
         if inspection.signatures.is_signed() {
             let colour = if inspection.signatures.all_intact() {
-                Color32::from_rgb(120, 190, 120)
+                good_colour(ui)
             } else {
                 ui.visuals().error_fg_color
             };
@@ -446,10 +485,7 @@ fn archival_tab(ui: &mut Ui, inspection: &mut Inspection) {
     ui.add_space(6.0);
     ui.label(format!("Checked against {}", report.checked));
     if report.passed {
-        ui.colored_label(
-            Color32::from_rgb(120, 190, 120),
-            "Every check performed passed.",
-        );
+        ui.colored_label(good_colour(ui), "Every check performed passed.");
     } else {
         ui.colored_label(
             ui.visuals().error_fg_color,
@@ -515,7 +551,7 @@ fn signatures_tab(ui: &mut Ui, inspection: &Inspection) {
 
     for signature in &report.signatures {
         let colour = if signature.verdict.is_intact() {
-            Color32::from_rgb(120, 190, 120)
+            good_colour(ui)
         } else {
             ui.visuals().error_fg_color
         };
@@ -611,6 +647,54 @@ pub const fn preferred_width() -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// WCAG relative luminance of an sRGB colour.
+    fn luminance(colour: Color32) -> f64 {
+        let channel = |c: u8| {
+            let c = f64::from(c) / 255.0;
+            if c <= 0.039_28 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(colour.r()) + 0.7152 * channel(colour.g()) + 0.0722 * channel(colour.b())
+    }
+
+    /// WCAG contrast ratio, 1 to 21.
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Status colours are read as text, on panels and in windows. 3:1 is the
+    /// WCAG floor for large or bold text and the least a status word needs to
+    /// be legible; the light palette exists because the dark one falls well
+    /// short of it on white.
+    #[test]
+    fn status_colours_are_legible_on_their_own_theme() {
+        for (name, visuals, palette) in [
+            ("dark", egui::Visuals::dark(), DARK_PALETTE),
+            ("light", egui::Visuals::light(), LIGHT_PALETTE),
+        ] {
+            for background in [visuals.panel_fill, visuals.window_fill] {
+                for (role, colour) in [
+                    ("critical", palette.critical),
+                    ("high", palette.high),
+                    ("good", palette.good),
+                ] {
+                    let ratio = contrast(colour, background);
+                    assert!(ratio >= 3.0, "{name} {role}: {ratio:.2}:1");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_dark_palette_would_not_do_on_a_light_theme() {
+        let light = egui::Visuals::light().panel_fill;
+        assert!(contrast(DARK_PALETTE.good, light) < 3.0);
+    }
 
     #[test]
     fn sizes_render_like_the_spec() {

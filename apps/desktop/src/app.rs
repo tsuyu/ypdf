@@ -73,6 +73,8 @@ pub struct YpdfApp {
     /// The main window, as a raw `HWND`, so the print dialog has an owner.
     #[cfg(windows)]
     window: Option<isize>,
+    /// Preferences remembered between runs: the colour theme.
+    settings: crate::settings::Settings,
 }
 
 impl YpdfApp {
@@ -84,7 +86,8 @@ impl YpdfApp {
         render: RenderHandle,
         open: Vec<PathBuf>,
     ) -> Self {
-        cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+        let settings = crate::settings::Settings::load();
+        cc.egui_ctx.set_theme(settings.theme.preference());
         cc.egui_ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         });
@@ -106,11 +109,20 @@ impl YpdfApp {
             print: crate::print::PrintPanel::default(),
             #[cfg(windows)]
             window: None,
+            settings,
         };
         for path in open {
             app.open(path);
         }
         app
+    }
+
+    /// Switch the interface colour theme and remember the choice.
+    fn set_theme(&mut self, ctx: &egui::Context, theme: crate::settings::Theme) {
+        tracing::info!(?theme, "colour theme changed");
+        ctx.set_theme(theme.preference());
+        self.settings.theme = theme;
+        self.settings.save();
     }
 
     /// Open a file in a new tab.
@@ -281,6 +293,10 @@ impl YpdfApp {
                 i.modifiers.command && i.key_pressed(Key::Z),
             )
         });
+        if ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::L)) {
+            let next = self.settings.theme.next();
+            self.set_theme(ctx, next);
+        }
         #[cfg(windows)]
         if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::P)) && !self.documents.is_empty()
         {
@@ -2528,6 +2544,31 @@ impl YpdfApp {
         });
     }
 
+    /// The colour theme button, at the right of the status bar. Not in the
+    /// toolbar: that is already wider than a small window, and a control that
+    /// can be pushed out of sight is no control. One click steps
+    /// Dark → Light → System, the same cycle as `Ctrl+Shift+L`.
+    fn theme_control(&mut self, ui: &mut egui::Ui) {
+        let theme = self.settings.theme;
+        let hover = match theme {
+            crate::settings::Theme::System => {
+                "Colour theme: following the system. Click for dark (Ctrl+Shift+L)"
+            }
+            crate::settings::Theme::Dark => "Colour theme: dark. Click for light (Ctrl+Shift+L)",
+            crate::settings::Theme::Light => {
+                "Colour theme: light. Click to follow the system (Ctrl+Shift+L)"
+            }
+        };
+        if ui
+            .small_button(theme.label())
+            .on_hover_text(hover)
+            .clicked()
+        {
+            let ctx = ui.ctx().clone();
+            self.set_theme(&ctx, theme.next());
+        }
+    }
+
     fn view_controls(&mut self, ui: &mut egui::Ui) {
         let Some(doc) = self.documents.get_mut(self.active) else {
             ui.weak("No document");
@@ -2679,6 +2720,8 @@ impl YpdfApp {
                     }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.theme_control(ui);
+                    ui.separator();
                     ui.weak(format!("{} workers", self.config.engine.workers));
                 });
             });
