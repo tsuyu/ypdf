@@ -119,14 +119,19 @@ build:windows:
   extends: .xwin-setup
   stage: build
   rules:
-    # Manual, on the default branch. A full cross build takes long enough that
-    # running it on every push would be a queue, and the lint job above already
-    # proves the workspace compiles for this target. Start it from the pipeline
-    # page when an exe is wanted; drop the `when: manual` to make it automatic.
+    # A v* tag is a release, so it builds without being asked — the same trigger
+    # .github/workflows/release.yml uses. Everywhere else it stays manual: a full
+    # cross build takes long enough that running it on every push would be a
+    # queue, and the lint job above already proves the workspace compiles for
+    # this target. Start it from the pipeline page when a build is wanted.
+    - if: $CI_COMMIT_TAG =~ /^v/
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       when: manual
       allow_failure: true    # the pipeline counts as passed when nobody starts it
   timeout: 60 minutes
+  variables:
+    TARGET: x86_64-pc-windows-msvc
+    PWSH_VERSION: 7.7.1
   cache:
     key: windows-release
     when: always
@@ -134,29 +139,50 @@ build:windows:
       - .cargo-home/registry
       - .cargo-home/git
       - .xwin-cache/
+      - vendor/
       - target/
   script:
-    - cargo xwin build --release --locked --target x86_64-pc-windows-msvc
-    - cp target/x86_64-pc-windows-msvc/release/ypdf.exe target/x86_64-pc-windows-msvc/release/ypdf-cli.exe .
-    # Printed so the artifact's dependencies are in the log, not just in the check.
-    - llvm-objdump -p ypdf.exe | grep -i 'DLL Name'
+    # PowerShell, for scripts/package.ps1 alone. The release archive is assembled
+    # by one script on every platform, so a release built here and one built on a
+    # laptop are the same archive; re-implementing the layout in bash would be a
+    # second copy to keep in step. Not from the Debian repo — that would add an
+    # apt source for one tool — and this tarball is what Microsoft publishes.
+    - curl -fsSL --retry 5 -o /tmp/pwsh.tar.gz "https://github.com/PowerShell/PowerShell/releases/download/v$PWSH_VERSION/powershell-$PWSH_VERSION-linux-x64.tar.gz"
+    - mkdir -p /opt/pwsh && tar -xzf /tmp/pwsh.tar.gz -C /opt/pwsh
+    - chmod +x /opt/pwsh/pwsh && ln -sf /opt/pwsh/pwsh /usr/local/bin/pwsh
+    - pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString()'
+    - cargo xwin build --release --locked --target "$TARGET"
+    # Printed so the binaries' dependencies are in the log, not just in the check.
+    - llvm-objdump -p "target/$TARGET/release/ypdf.exe" | grep -i 'DLL Name'
     # Fail if an exe still imports the Visual C++ runtime: crt-static was lost,
     # and the archive would then only run on a machine that has the
     # redistributable installed.
     # (Not "! cmd": bash's errexit ignores a negated command, so it could never fail the job.)
     - |
       for exe in ypdf.exe ypdf-cli.exe; do
-        if llvm-objdump -p "$exe" | grep -iE 'vcruntime|msvcp|api-ms-win-crt|ucrtbase'; then
+        if llvm-objdump -p "target/$TARGET/release/$exe" | grep -iE 'vcruntime|msvcp|api-ms-win-crt|ucrtbase'; then
           echo "$exe imports the Visual C++ runtime: crt-static was lost"; exit 1
         fi
       done
-    - sha256sum ypdf.exe ypdf-cli.exe
+    # The version comes from the tag, and has to agree with Cargo.toml: a tag
+    # that disagrees means one of the two is wrong, and guessing which would
+    # ship a mislabelled archive.
+    - |
+      declared="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then VERSION="${CI_COMMIT_TAG#v}"; else VERSION="$declared"; fi
+      if [ "$VERSION" != "$declared" ]; then
+        echo "tag says $VERSION, Cargo.toml says $declared"; exit 1
+      fi
+      echo "packaging ypdf $VERSION for $TARGET"
+    # The Windows PDFium, not this runner's Linux one: it is the DLL the exes bind
+    # at run time, so it is the one that has to travel beside them.
+    - PDFIUM_ASSET=pdfium-win-x64.tgz PDFIUM_TRIPLE="$TARGET" bash scripts/fetch-pdfium.sh
+    - pwsh -NoProfile -File scripts/package.ps1 -Version "$VERSION" -Target "$TARGET" -SkipBuild
   artifacts:
-    # Bare executables, not a release archive: keep vendor/pdfium/<triple>/ beside
-    # them or nothing opens. Packaging stays in scripts/package.ps1 and
-    # .github/workflows/release.yml.
-    name: "ypdf-$CI_COMMIT_SHORT_SHA"
+    # The same layout scripts/package.ps1 produces locally: both exes and
+    # vendor/pdfium/<triple>/bin/pdfium.dll, so the download runs as it is.
+    name: "ypdf-$CI_COMMIT_REF_SLUG-$CI_COMMIT_SHORT_SHA"
     paths:
-      - ypdf.exe
-      - ypdf-cli.exe
+      - dist/*.zip
+      - dist/*.zip.sha256
     expire_in: 2 weeks

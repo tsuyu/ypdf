@@ -93,11 +93,7 @@ fn main() -> eframe::Result {
 fn report_window_failure(detail: &str) {
     let message = window_failure_message(detail);
     tracing::error!("{message}");
-    let _ = rfd::MessageDialog::new()
-        .set_level(rfd::MessageLevel::Error)
-        .set_title("yPDF")
-        .set_description(&message)
-        .show();
+    show_error_dialog(&message);
 }
 
 /// What to tell someone whose window did not open.
@@ -114,14 +110,39 @@ fn window_failure_message(detail: &str) -> String {
 }
 
 /// Report an engine error the way the CLI would, then exit with its code.
+///
+/// "The way the CLI would" is not enough on its own. A release build is
+/// `windows_subsystem = "windows"`, so it has no console and `eprintln!` goes
+/// nowhere: a double-click on a machine without PDFium exits with code 10 and
+/// shows nothing at all, which reads as "this program does not work". The
+/// message therefore also goes to a plain Win32 dialog there — the same channel
+/// `report_window_failure` uses, and for the same reason. Debug builds keep the
+/// console they are run from, and the CLI keeps stderr, which scripts read.
 fn fatal_on_error<T>(result: Result<T, Error>) -> T {
     match result {
         Ok(value) => value,
-        Err(e) => {
-            eprintln!("{}", e.report().to_human());
-            std::process::exit(e.exit_code());
+        Err(error) => {
+            let message = error.report().to_human();
+            // Logged as well as shown: a dialog is dismissed, and whoever has to
+            // work out what happened afterwards reads the log. Before logging is
+            // installed this is a no-op rather than a failure, which is the right
+            // trade — the dialog is what the person in front of the machine sees.
+            tracing::error!("{message}");
+            eprintln!("{message}");
+            #[cfg(all(windows, not(debug_assertions)))]
+            show_error_dialog(&message);
+            std::process::exit(error.exit_code());
         }
     }
+}
+
+/// Put an error in front of someone who will never see stderr.
+fn show_error_dialog(message: &str) {
+    let _ = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title("yPDF")
+        .set_description(message)
+        .show();
 }
 
 /// The directory a project-level `config.toml` would live in.

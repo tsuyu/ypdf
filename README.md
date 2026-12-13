@@ -79,11 +79,12 @@ Two pipelines run the same gate: `.github/workflows/ci.yml` on GitHub, and
 `.gitlab-ci.yml` on the company GitLab (`git.osdec.gov.my/tsuyu/ypdf`).
 
 The GitLab runner is Linux, so there the lint and release build cross-compile to
-Windows with cargo-xwin and the tests run natively on Linux. A full Windows
-build is not started on every push — start `build:windows` by hand from the
-pipeline page when an exe is wanted; it keeps the two executables for two weeks
-as artifacts. Keep `vendor/pdfium/x86_64-pc-windows-msvc/` beside them, or
-nothing opens.
+Windows with cargo-xwin and the tests run natively on Linux. A full Windows build
+does not run on every push: a `v*` tag builds it automatically, and on `main` it
+can be started by hand from the pipeline page. Either way the artifact is the
+same archive `scripts/package.ps1` produces locally — both executables and
+`vendor/pdfium/x86_64-pc-windows-msvc/` inside one zip, so it runs straight from
+the download — kept for two weeks.
 
 If PDFium cannot be found, the application says so at startup and lists every
 path it searched. `YPDF_PDFIUM_PATH` overrides the search.
