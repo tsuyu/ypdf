@@ -1,0 +1,160 @@
+# Checks on every push, on the company GitLab (git.osdec.gov.my/tsuyu/ypdf).
+#
+# The runner there is Linux with a Docker executor, so this file is not a
+# transcription of .github/workflows/ci.yml — it is the same gate fitted to a
+# different runner. Two consequences worth knowing before editing:
+#
+#   * There is no Windows runner, so the Windows side cross-compiles with
+#     cargo-xwin. Linting and building therefore target x86_64-pc-windows-msvc,
+#     which is also the only target yPDF ships for. The tests go the other way
+#     and run on Linux, because a Linux runner cannot execute a Windows test
+#     binary. Neither replaces the Windows test run in .github/workflows/ci.yml
+#     whenever GitHub is reachable.
+#   * PDFium is bound at run time, not linked (see
+#     crates/ypdf-render/src/library.rs), so building needs no PDFium at all.
+#     Only the Linux tests fetch it.
+#
+# lint: every push. test: every push. build:windows: started by hand from the
+# pipeline page, on main.
+
+default:
+  image: rust:1.92           # rust-toolchain.toml pins 1.92, so nothing to download
+  interruptible: true        # a newer pipeline on the same branch cancels this one
+
+stages: [check, build]
+
+variables:
+  CARGO_HOME: "$CI_PROJECT_DIR/.cargo-home"
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"    # smaller cache, faster build
+  # The runner's connection to crates.io stalls now and then: wait longer and retry more.
+  CARGO_HTTP_TIMEOUT: "120"
+  CARGO_NET_RETRY: "10"
+  CARGO_HTTP_MULTIPLEXING: "false"
+  XWIN_ARCH: x86_64
+  XWIN_CACHE_DIR: "$CI_PROJECT_DIR/.xwin-cache"
+  XWIN_VERSION_TAG: v0.24.2
+  XWIN_SHA256: b17075336a26dbbb11e6ad02c91b198da175f2fab7e252ca60cce532ab61337d
+  # Static C runtime, so the exes need no Visual C++ redistributable — that is a
+  # promise the README makes to Windows Server users. (A .cargo/config.toml
+  # could say it too, but rustflags from the environment win over it, and
+  # cargo-xwin sets some.)
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+
+.linux-deps:
+  before_script:
+    # eframe builds against GTK on Linux for the native file dialogs and against
+    # xkbcommon/wayland/xcb for input and windowing; none of it is in the rust
+    # image. The tests never open a window, but they still link all of it.
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends
+      pkg-config libgtk-3-dev libxkbcommon-dev libwayland-dev
+      libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+.xwin-setup:
+  before_script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends clang lld llvm cmake ninja-build nasm
+    # cargo-xwin calls these by their Windows-style names; Debian ships the
+    # GNU-named binaries and may not provide the aliases.
+    - command -v clang-cl || ln -s "$(command -v clang)" /usr/local/bin/clang-cl
+    - command -v llvm-lib || ln -s "$(command -v llvm-ar)" /usr/local/bin/llvm-lib
+    - command -v lld-link || ln -s "$(command -v ld.lld)" /usr/local/bin/lld-link
+    - clang --version | head -1; nasm -v
+    - rustup target add x86_64-pc-windows-msvc
+    - rustup component add llvm-tools
+    - curl -fsSL --retry 5 -o /tmp/cargo-xwin.tar.gz "https://github.com/rust-cross/cargo-xwin/releases/download/$XWIN_VERSION_TAG/cargo-xwin-$XWIN_VERSION_TAG.x86_64-unknown-linux-musl.tar.gz"
+    - echo "$XWIN_SHA256  /tmp/cargo-xwin.tar.gz" | sha256sum -c -
+    - tar -xzf /tmp/cargo-xwin.tar.gz -C /usr/local/bin cargo-xwin
+
+lint:
+  extends: .xwin-setup
+  stage: check
+  timeout: 60 minutes
+  cache:
+    key: windows-lint
+    when: always             # keep the downloads even if the job fails
+    paths:
+      - .cargo-home/registry
+      - .cargo-home/git
+      - .xwin-cache/
+      - target/
+  script:
+    - rustup component add rustfmt clippy
+    # Formatting is identical on every platform, so it runs first: it is the
+    # cheapest failure to report and does not need the cross toolchain.
+    - cargo fmt --all --check
+    # Against the Windows target, because that is what ships and it is the only
+    # target ypdf-print is even compiled for. The workspace warns on
+    # unwrap/expect/todo rather than denying them, so CI is where that warning
+    # has to bite.
+    - cargo xwin clippy --workspace --all-targets --locked --target x86_64-pc-windows-msvc -- -D warnings
+
+test:
+  extends: .linux-deps
+  stage: check
+  timeout: 60 minutes
+  cache:
+    key: linux-test
+    when: always
+    paths:
+      - .cargo-home/registry
+      - .cargo-home/git
+      - vendor/
+      - target/
+  script:
+    # vendor/ is gitignored, so a checkout has no PDFium at all, and the tests
+    # that render, extract text, or read a signature all need it. The download is
+    # checked against scripts/pdfium.sha256 before anything is unpacked. Invoked
+    # through bash: the file is tracked without an executable bit.
+    - bash scripts/fetch-pdfium.sh
+    # No display needed. Every raster goes through PDFium offscreen and no test
+    # opens a window.
+    - cargo test --workspace --locked
+
+build:windows:
+  extends: .xwin-setup
+  stage: build
+  rules:
+    # Manual, on the default branch. A full cross build takes long enough that
+    # running it on every push would be a queue, and the lint job above already
+    # proves the workspace compiles for this target. Start it from the pipeline
+    # page when an exe is wanted; drop the `when: manual` to make it automatic.
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true    # the pipeline counts as passed when nobody starts it
+  timeout: 60 minutes
+  cache:
+    key: windows-release
+    when: always
+    paths:
+      - .cargo-home/registry
+      - .cargo-home/git
+      - .xwin-cache/
+      - target/
+  script:
+    - cargo xwin build --release --locked --target x86_64-pc-windows-msvc
+    - cp target/x86_64-pc-windows-msvc/release/ypdf.exe target/x86_64-pc-windows-msvc/release/ypdf-cli.exe .
+    # Printed so the artifact's dependencies are in the log, not just in the check.
+    - llvm-objdump -p ypdf.exe | grep -i 'DLL Name'
+    # Fail if an exe still imports the Visual C++ runtime: crt-static was lost,
+    # and the archive would then only run on a machine that has the
+    # redistributable installed.
+    # (Not "! cmd": bash's errexit ignores a negated command, so it could never fail the job.)
+    - |
+      for exe in ypdf.exe ypdf-cli.exe; do
+        if llvm-objdump -p "$exe" | grep -iE 'vcruntime|msvcp|api-ms-win-crt|ucrtbase'; then
+          echo "$exe imports the Visual C++ runtime: crt-static was lost"; exit 1
+        fi
+      done
+    - sha256sum ypdf.exe ypdf-cli.exe
+  artifacts:
+    # Bare executables, not a release archive: keep vendor/pdfium/<triple>/ beside
+    # them or nothing opens. Packaging stays in scripts/package.ps1 and
+    # .github/workflows/release.yml.
+    name: "ypdf-$CI_COMMIT_SHORT_SHA"
+    paths:
+      - ypdf.exe
+      - ypdf-cli.exe
+    expire_in: 2 weeks

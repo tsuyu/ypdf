@@ -70,7 +70,20 @@ cargo run -p ypdf-desktop -- document.pdf
 ```
 
 Requires Rust 1.92. On Linux, eframe needs the GTK and xkbcommon development
-packages — see [.github/workflows/ci.yml](.github/workflows/ci.yml).
+packages — see [.github/workflows/ci.yml](.github/workflows/ci.yml) and
+[.gitlab-ci.yml](.gitlab-ci.yml).
+
+## Continuous integration
+
+Two pipelines run the same gate: `.github/workflows/ci.yml` on GitHub, and
+`.gitlab-ci.yml` on the company GitLab (`git.osdec.gov.my/tsuyu/ypdf`).
+
+The GitLab runner is Linux, so there the lint and release build cross-compile to
+Windows with cargo-xwin and the tests run natively on Linux. A full Windows
+build is not started on every push — start `build:windows` by hand from the
+pipeline page when an exe is wanted; it keeps the two executables for two weeks
+as artifacts. Keep `vendor/pdfium/x86_64-pc-windows-msvc/` beside them, or
+nothing opens.
 
 If PDFium cannot be found, the application says so at startup and lists every
 path it searched. `YPDF_PDFIUM_PATH` overrides the search.
