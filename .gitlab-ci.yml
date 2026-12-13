@@ -111,7 +111,9 @@ test:
     - bash scripts/fetch-pdfium.sh
     # No display needed. Every raster goes through PDFium offscreen and no test
     # opens a window.
-    - cargo test --workspace --locked
+    # --no-fail-fast so one failing test target does not hide the ones after it:
+    # a single run should report everything that is wrong, not the first thing.
+    - cargo test --workspace --locked --no-fail-fast
 
 build:windows:
   extends: .xwin-setup

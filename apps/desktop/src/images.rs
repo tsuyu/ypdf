@@ -330,9 +330,13 @@ mod tests {
     use super::*;
 
     fn dialog_with(names: &[&str]) -> ImagesDialog {
+        dialog_with_paths(&names.iter().map(PathBuf::from).collect::<Vec<_>>())
+    }
+
+    fn dialog_with_paths(paths: &[PathBuf]) -> ImagesDialog {
         let mut dialog = ImagesDialog::default();
-        for name in names {
-            dialog.push(PathBuf::from(name));
+        for path in paths {
+            dialog.push(path.clone());
         }
         dialog
     }
@@ -351,6 +355,18 @@ mod tests {
 
     #[test]
     fn entries_are_labelled_by_file_name() {
+        // Built with the separator this platform actually uses. A hard-coded
+        // backslash only separates on Windows: elsewhere it is an ordinary
+        // character, so `C:\scans\receipt-01.jpg` is a single long file name
+        // and that whole string is the correct label there. The Windows case is
+        // pinned separately, on Windows.
+        let dialog = dialog_with_paths(&[std::path::Path::new("scans").join("receipt-01.jpg")]);
+        assert_eq!(dialog.entries[0].label, "receipt-01.jpg");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn entries_are_labelled_by_file_name_on_a_windows_path() {
         let dialog = dialog_with(&[r"C:\scans\receipt-01.jpg"]);
         assert_eq!(dialog.entries[0].label, "receipt-01.jpg");
     }
